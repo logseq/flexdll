@@ -27,6 +27,7 @@ let default_libs = ref []
 let cc = function
   | `MSVC -> Version.msvc
   | `MSVC64 -> Version.msvc64
+  | `MSVCARM64 -> Version.msvcarm64
   | `CYGWIN64 -> Version.cygwin64
   | `MINGW -> Version.mingw
   | `MINGW64 -> Version.mingw64
@@ -48,7 +49,7 @@ let flexdir =
     Filename.dirname Sys.executable_name
 
 let ext_obj () =
-  if !toolchain = `MSVC || !toolchain = `MSVC64 then ".obj" else ".o"
+  if !toolchain = `MSVC || !toolchain = `MSVC64 || !toolchain = `MSVCARM64 then ".obj" else ".o"
 
 (* Temporary files *)
 
@@ -194,7 +195,7 @@ let build_diversion lst =
   let lst =
     match !toolchain with
     | `MINGW | `MINGW64 | `GNAT | `GNAT64 | `CYGWIN64 -> lst
-    | `MSVC | `MSVC64 | `LIGHTLD ->
+    | `MSVC | `MSVC64 | `MSVCARM64 | `LIGHTLD ->
       (* UTF-16 response files required *)
       try
         let lst = List.map toutf16 lst in
@@ -207,7 +208,7 @@ let build_diversion lst =
   "@" ^ responsefile
 
 let run_command cmd =
-  let pipe_to_null = (!toolchain = `MSVC || !toolchain = `MSVC64) in
+  let pipe_to_null = (!toolchain = `MSVC || !toolchain = `MSVC64 || !toolchain = `MSVCARM64) in
   let silencer = if pipe_to_null then " >NUL 2>NUL" else ""
   in
   (* note: for Cygwin, using bash allow to follow symlinks to find
@@ -342,7 +343,7 @@ let find_file_exn =
             let base = String.sub fn 2 (String.length fn - 2) in
             if String.length base > 0 && base.[0] = ':' then
               [String.sub base 1 (String.length base - 1)], []
-            else if !toolchain = `MSVC || !toolchain = `MSVC64 then
+            else if !toolchain = `MSVC || !toolchain = `MSVC64 || !toolchain = `MSVCARM64 then
               ["lib" ^ base; base], standard_suffixes
             else
               ["lib" ^ base], standard_suffixes
@@ -372,12 +373,14 @@ let int_to_buf b i =
   assert(i >= 0);
   match !machine with
   | `x86 -> int32_to_buf b i
+  | `arm64
   | `x64 -> int32_to_buf b i; int32_to_buf b 0
 
 let exportable s =
   match !machine with
   | `x86 ->
       s <> "" && (s.[0] = '_' || s.[0] = '?')
+  | `arm64
   | `x64 ->
       if String.length s > 2 && s.[0] = '?' && s.[1] = '?' then false
       else true
@@ -392,6 +395,7 @@ let drop_underscore obj s =
         | '?' -> s
         | _ -> failwith (Printf.sprintf "In %s, symbol %s doesn't start with _ or ?" obj.obj_name s)
       end
+  | `arm64
   | `x64 ->
       s
 
@@ -423,7 +427,7 @@ module StrSet = Set.Make(String)
    by their name). It also lists segments that are normally write-protected
    and that must be de-protected to enable the patching process. *)
 
-let add_reloc_table obj obj_name p =
+let add_reloc_table obj obj_name p trampolines =
   let sname = Symbol.gen_sym () in (* symbol pointing to the reloc table *)
   let sect = Section.create ".reltbl" 0xc0300040l in
   let data = Buffer.create 1024 in
@@ -445,43 +449,61 @@ let add_reloc_table obj obj_name p =
 
          rtype
          - https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#x64-processors *)
-      let kind = match !machine, rel.rtype with
+      let kind, may_trampoline = match !machine, rel.rtype with
         | `x86, 0x06 (* IMAGE_REL_I386_DIR32 *)
+        | `arm64, 0x0e (* IMAGE_REL_ARM64_ADDR64 *)
         | `x64, 0x01 (* IMAGE_REL_AMD64_ADDR64 *) ->
-            0x0002 (* absolute, native size (32/64) *)
+            0x0002, false (* absolute, native size (32/64) *)
 
         | `x86, 0x07 (* IMAGE_REL_I386_DIR32NB *)
         | `x64, 0x03 (* IMAGE_REL_AMD64_ADDR32NB *) ->
-            0x0007 (* 32nb *)
+            0x0007, true (* 32nb *)
 
         | `x64, 0x04 (* IMAGE_REL_AMD64_REL32 *)
+        | `arm64, 0x11 (* IMAGE_REL_ARM64_REL32 *)
         | `x86, 0x14 (* IMAGE_REL_I386_REL32 *) when not !no_rel_relocs ->
-            0x0001 (* rel32 *)
+            0x0001, true (* rel32 *)
 
         | `x64, 0x05 (* IMAGE_REL_AMD64_REL32_1 *) when not !no_rel_relocs->
-            0x0004 (* rel32_1 *)
+            0x0004, true (* rel32_1 *)
         | `x64, 0x06 (* IMAGE_REL_AMD64_REL32_2 *) when not !no_rel_relocs->
-            0x0005 (* rel32_2 *)
+            0x0005, true (* rel32_2 *)
         | `x64, 0x07 (* IMAGE_REL_AMD64_REL32_3 *) when not !no_rel_relocs->
-            0x0008 (* rel32_3 *)
+            0x0008, true (* rel32_3 *)
         | `x64, 0x08 (* IMAGE_REL_AMD64_REL32_4 *) when not !no_rel_relocs->
-            0x0003 (* rel32_4 *)
+            0x0003, true (* rel32_4 *)
         | `x64, 0x09 (* IMAGE_REL_AMD64_REL32_5 *) when not !no_rel_relocs->
-            0x0006 (* rel32_5 *)
+            0x0006, true (* rel32_5 *)
+
+        | `arm64, 0x03 (* IMAGE_REL_ARM64_BRANCH26 *) ->
+            0x0009, true
+        | `arm64, 0x06 (* IMAGE_REL_ARM64_PAGEOFFSET_12A *) ->
+            0x000a, false
+        | `arm64, 0x04 (* IMAGE_REL_ARM64_PAGEBASE_REL21 *) ->
+            0x000b, false
 
         | (`x86 | `x64), (0x0a (* IMAGE_REL_{I386|AMD64}_SECTION *) |
-                          0x0b (* IMAGE_REL_{I386|AMD64}_SECREL*) ) ->
-            0x0100 (* debug relocs: ignore *)
+                          0x0b (* IMAGE_REL_{I386|AMD64}_SECREL*) )
+        | `arm64, (0x0d (* IMAGE_REL_ARM64_SECTION *) |
+                   0x08 (* IMAGE_REL_ARM64_SECREL *) ) ->
+            0x0100, false (* debug relocs: ignore *)
 
-        | _, k ->
+        | machine, k ->
+            let rtype =
+              match machine, k with
+              | `arm64, 0x07 -> "IMAGE_REL_ARM64_PAGEOFFSET_12L"
+              | `arm64, 0x0f -> "IMAGE_REL_ARM64_BRANCH19"
+              | `arm64, 0x10 -> "IMAGE_REL_ARM64_BRANCH14"
+              | _ -> Printf.sprintf "%04x" k in
             let msg =
-              Printf.sprintf "Unsupported relocation kind %04x for %s in %s"
-                k rel.symbol.sym_name obj_name
+              Printf.sprintf "Unsupported relocation kind %s for %s in %s"
+                rtype rel.symbol.sym_name obj_name
             in
             failwith msg
 (*            Printf.eprintf "%s\n%!" msg;
             0x0001 *)
       in
+      if may_trampoline then trampolines := StrSet.add rel.symbol.sym_name !trampolines;
       int_to_buf data kind;
 
       (* name *)
@@ -553,7 +575,7 @@ let add_reloc_table obj obj_name p =
 (* Create a table for import symbols __imp_XXX *)
 
 let add_import_table obj imports =
-  let ptr_size = match !machine with `x86 -> 4 | `x64 -> 8 in
+  let ptr_size = match !machine with `x86 -> 4 | `arm64 | `x64 -> 8 in
   let sect = Section.create ".imptbl" 0xc0300040l in
   obj.sections <- sect :: obj.sections;
   sect.data <- `String (Bytes.make (ptr_size * List.length imports) '\000');
@@ -618,6 +640,17 @@ let add_master_reloc_table obj names symname =
   sect.data <- `String (Buffer.to_bytes data);
   obj.sections <- sect :: obj.sections
 
+let add_master_jmp_table obj names symname =
+  let trampolines = StrSet.cardinal names + 64 in (* XXX Dirty hack, since ldr trampolines are per-relocation, not per symbol *)
+  let sect = Section.create ".mjmptbl" 0xe0500020l in
+  let size =
+    match !machine with
+    | `x64 -> 16
+    | `arm64 -> 16
+    | `x86 -> assert false in
+  obj.symbols <- (Symbol.export symname sect 0l) :: obj.symbols;
+  sect.data <- `Uninit (trampolines * size);
+  obj.sections <- sect :: obj.sections
 
 
 let collect_dllexports obj =
@@ -631,7 +664,7 @@ let collect_dllexports obj =
       (List.find_all (fun (cmd,_args) -> String.uppercase_ascii cmd = "EXPORT") dirs)
   in
   match !toolchain with
-  | `MSVC | `MSVC64 -> List.map (drop_underscore obj) l
+  | `MSVC | `MSVC64 | `MSVCARM64 -> List.map (drop_underscore obj) l
   | _ -> l
 
 let collect f l =
@@ -663,7 +696,7 @@ let parse_dll_exports fn =
 
 
 let dll_exports fn = match !toolchain with
-  | `MSVC | `MSVC64 | `LIGHTLD ->
+  | `MSVC | `MSVC64 | `MSVCARM64 | `LIGHTLD ->
       failwith "Creation of import library not supported for this toolchain"
   | `GNAT | `GNAT64 | `CYGWIN64 | `MINGW | `MINGW64 ->
       let dmp = temp_file "dyndll" ".dmp" in
@@ -756,7 +789,7 @@ let build_dll link_exe output_file files exts extra_args =
   let libs = collect (function (f, `Lib (x,_)) -> Some (f,x) | _ -> None) files in
 
   let with_data_symbol symbols sym_name f =
-    if !toolchain <> `MSVC && !toolchain <> `MSVC64 then
+    if !toolchain <> `MSVC && !toolchain <> `MSVC64 && !toolchain <> `MSVCARM64 then
       match check_prefix "__nm_" sym_name with
       | None -> ()
       | Some s ->
@@ -864,9 +897,9 @@ let build_dll link_exe output_file files exts extra_args =
     List.iter (fun fn -> collect_file (find_file fn)) exts;
 
     if main_pgm then add_def (usym "static_symtable")
-    else add_def (usym "reloctbl");
+    else (add_def (usym "reloctbl"); if !machine = `x64 || !machine = `arm64 then add_def (usym "jmptbl"));
 
-    if !machine = `x64 then add_def "__ImageBase"
+    if !machine = `x64 || !machine = `arm64 then add_def "__ImageBase"
     else add_def "___ImageBase";
 
     !defined, !from_imports, (Hashtbl.find aliases), (Hashtbl.find alternates)
@@ -922,6 +955,7 @@ let build_dll link_exe output_file files exts extra_args =
 
   let libobjects = Hashtbl.create 16 in
   let reloctbls = ref [] in
+  let trampolines = ref StrSet.empty in
   let exported = ref StrSet.empty in
 
   List.iter (fun s -> exported := StrSet.add (usym s) !exported) !defexports;
@@ -959,7 +993,7 @@ let build_dll link_exe output_file files exts extra_args =
       Printf.printf "** Imported symbols for %s:\n%!" name;
       StrSet.iter print_endline imps
     );
-    let sym = add_reloc_table obj name (fun s -> StrSet.mem s.sym_name imps) in
+    let sym = add_reloc_table obj name (fun s -> StrSet.mem s.sym_name imps) trampolines in
     reloctbls := sym :: !reloctbls
   in
 
@@ -1066,7 +1100,11 @@ let build_dll link_exe output_file files exts extra_args =
 
   add_export_table obj (if !noexport then [] else StrSet.elements !exported)
     (usym (if main_pgm then "static_symtable" else "symtbl"));
-  if not main_pgm then add_master_reloc_table obj !reloctbls (usym "reloctbl");
+  if not main_pgm then begin
+    add_master_reloc_table obj !reloctbls (usym "reloctbl");
+    if !machine = `x64 || !machine = `arm64 then
+      add_master_jmp_table obj !trampolines (usym "jmptbl");
+  end;
 
   if !errors then
     exit 2;
@@ -1125,7 +1163,7 @@ let build_dll link_exe output_file files exts extra_args =
   end;
 
   let cmd = match !toolchain with
-    | `MSVC | `MSVC64 ->
+    | `MSVC | `MSVC64 | `MSVCARM64 ->
         let link = Option.value !Cmdline.use_linker ~default:"link" in
 
         (* Putting the file the descriptor object at the beginning
@@ -1148,7 +1186,9 @@ let build_dll link_exe output_file files exts extra_args =
         in
 
         let extra_args =
-          if !machine = `x64 then (Printf.sprintf "/base:%s " !base_addr) ^ extra_args else extra_args
+          match !machine, !base_addr with
+          | `x64, Some base_addr -> Printf.sprintf "/base:%s %s" base_addr extra_args
+          | _ -> extra_args
         in
 
         let extra_args =
@@ -1169,15 +1209,17 @@ let build_dll link_exe output_file files exts extra_args =
            with the Windows 7 SDK in 64-bit mode. *)
 
         Printf.sprintf
-          "%s /nologo %s%s%s%s%s /implib:%s /out:%s /subsystem:%s %s %s %s"
+          "%s /nologo %s%s%s%s%s%s /implib:%s /out:%s /subsystem:%s %s %s %s"
           link
           (if !verbose >= 2 then "/verbose " else "")
           (if link_exe = `EXE then "" else "/dll ")
           (if main_pgm then "" else "/export:symtbl /export:reloctbl ")
+          (if main_pgm || !machine = `x86 then "" else "/export:jmptbl ")
           (if main_pgm then "" else if !noentry then "/noentry " else
           let s =
             match !machine with
             | `x86 -> "FlexDLLiniter@12"
+            | `arm64
             | `x64 -> "FlexDLLiniter"
           in
           Printf.sprintf "/entry:%s " s
@@ -1194,8 +1236,15 @@ let build_dll link_exe output_file files exts extra_args =
           else
             let def_file, oc = open_temp_file "flexlink" ".def" in
             Printf.fprintf oc "EXPORTS\n  reloctbl\n  symtbl\n";
+            if !machine = `x64 || !machine = `arm64 then
+              Printf.fprintf oc "  jmptbl\n";
             close_out oc;
             Filename.quote def_file
+        in
+        let extra_args =
+          match !machine, !base_addr with
+          | `x64, Some base_addr -> Printf.sprintf "-Xlinker --image-base -Xlinker %s %s" base_addr extra_args
+          | _ -> extra_args
         in
         Printf.sprintf
           "%s %s%s%s -L. %s %s -o %s %s %s %s %s"
@@ -1216,8 +1265,15 @@ let build_dll link_exe output_file files exts extra_args =
           else
             let def_file, oc = open_temp_file "flexlink" ".def" in
             Printf.fprintf oc "EXPORTS\n  reloctbl\n  symtbl\n";
+            if !machine = `x64 || !machine = `arm64 then
+              Printf.fprintf oc "  jmptbl\n";
             close_out oc;
             Filename.quote def_file
+        in
+        let extra_args =
+          match !machine, !base_addr with
+          | `x64, Some base_addr -> Printf.sprintf "-Xlinker --image-base -Xlinker %s %s" base_addr extra_args
+          | _ -> extra_args
         in
         Printf.sprintf
           "%s -m%s %s%s%s -L. %s %s -o %s %s %s %s %s %s"
@@ -1262,6 +1318,7 @@ let build_dll link_exe output_file files exts extra_args =
           let default_manifest =
             match !machine with
             | `x86 -> "default.manifest"
+            | `arm64 -> "default_arm64.manifest" (* XXX COMBAK *)
             | `x64 -> "default_amd64.manifest"
           in
           Filename.concat flexdir default_manifest
@@ -1442,7 +1499,7 @@ let setup_toolchain () =
           ];
       default_libs := ["-lkernel32"; "-luser32"; "-ladvapi32";
                        "-lshell32"; "-lcygwin"; "-lgcc_s"; "-lgcc"]
-  | `MSVC | `MSVC64 ->
+  | `MSVC | `MSVC64 | `MSVCARM64 ->
       search_path := !dirs @
         parse_libpath (try Sys.getenv "LIB" with Not_found -> "");
       if not !custom_crt then
@@ -1484,7 +1541,7 @@ let compile_if_needed file =
   if Filename.check_suffix file ".c" then begin
     let tmp_obj = temp_file "dyndll" (ext_obj ()) in
     let (pipe, stdout) =
-      if (!toolchain = `MSVC || !toolchain = `MSVC64) && !verbose < 2 && not !dry_mode then
+      if (!toolchain = `MSVC || !toolchain = `MSVC64 || !toolchain = `MSVCARM64) && !verbose < 2 && not !dry_mode then
         try
           let (t, c) = open_temp_file "msvc" "stdout" in
           close_out c;
@@ -1494,7 +1551,7 @@ let compile_if_needed file =
       else
         ("", "") in
     let cmd = match !toolchain with
-      | `MSVC | `MSVC64 ->
+      | `MSVC | `MSVC64 | `MSVCARM64 ->
           Printf.sprintf
             "%s /c /MD /nologo /Fo%s %s %s%s"
             (cc !toolchain)
@@ -1557,6 +1614,7 @@ let all_files () =
   let tc = match !toolchain with
   | `MSVC -> "msvc.obj"
   | `MSVC64 -> "msvc64.obj"
+  | `MSVCARM64 -> "msvcarm64.obj"
   | `CYGWIN64 -> "cygwin64.o"
   | `MINGW64 -> "mingw64.o"
   | `GNAT -> "gnat.o"
