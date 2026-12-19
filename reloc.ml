@@ -456,6 +456,7 @@ let add_reloc_table obj obj_name p trampolines =
             0x0002, false (* absolute, native size (32/64) *)
 
         | `x86, 0x07 (* IMAGE_REL_I386_DIR32NB *)
+        | `arm64, 0x02 (* IMAGE_REL_ARM64_ADDR32NB *)
         | `x64, 0x03 (* IMAGE_REL_AMD64_ADDR32NB *) ->
             0x0007, true (* 32nb *)
 
