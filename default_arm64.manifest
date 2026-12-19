@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- ARM64 has no VC90-era CRT side-by-side heritage: unlike the amd64
+       manifest, there is deliberately no dependentAssembly reference here.
+       The file exists so that flexlink's manifest merging has a valid
+       default input for the platform. -->
+</assembly>
