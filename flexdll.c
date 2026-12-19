@@ -469,16 +469,31 @@ once_more_with_feeling:
           err->code = 3;
           return;
         }
-        /* - Is this sound? */
-        DEBUG("Adding a veneer :-/");
+        /* Veneer: replace the adrp with an unconditional branch to a
+           trampoline which loads the page base into the original adrp
+           destination register with an absolute 64-bit load and branches
+           back to the instruction after the adrp:
+
+             trampoline+0:  ldr xN, [pc, +8]   ; forward over b and into the quad
+             trampoline+4:  b (ptr->addr + 4)
+             trampoline+8:  .quad (s & ~0xfff)
+
+           The original adrp site becomes: b trampoline.
+           All branches are within the module's own jmptbl area. */
+        DEBUG("Adding a veneer");
         void* trampoline = *jmptbl;
         DEBUG("Using 16 bytes of jmptbl at %p", trampoline);
-        /* 0x58000090 which should do ldr xip0, PC64+4 XXX Description, etc. */
-        /* br xip0 */
-        *((PUINT_PTR)trampoline) = 0x1400000058000040 + ((((INT_PTR)ptr->addr - (UINT_PTR)trampoline) & 0xffffffc) << 30) + (*((UINT*)ptr->addr) & 0x1f);
-        *((PUINT_PTR)trampoline + 1) = (s & ~0xfff);
-        DEBUG("Computed veneer of 0x%llx loading 0x%llx at %p", *((PUINT_PTR)trampoline), *((PUINT_PTR)trampoline + 1), trampoline);
-        *((UINT32*) ptr->addr) = ((UINT32)((INT_PTR)trampoline - (INT_PTR)(ptr->addr)) >> 2) + 0x14000000;
+        {
+          UINT32 rd = *((UINT32*)ptr->addr) & 0x1f;
+          UINT32 ldr_lit = 0x58000040 | rd;
+          INT_PTR back = ((INT_PTR)ptr->addr - (INT_PTR)trampoline) >> 2;
+          UINT32 b_back = 0x14000000 | ((UINT32)back & 0x3ffffff);
+          *((PUINT_PTR)trampoline) = (UINT_PTR)ldr_lit | ((UINT_PTR)b_back << 32);
+          *((PUINT_PTR)trampoline + 1) = (s & ~(UINT_PTR)0xfff);
+          INT_PTR fwd = ((INT_PTR)trampoline - (INT_PTR)ptr->addr) >> 2;
+          *((UINT32*) ptr->addr) = 0x14000000 | ((UINT32)fwd & 0x3ffffff);
+        }
+        DEBUG("Computed veneer at %p", trampoline);
         *((UINT_PTR*)jmptbl) += 16;
       } else {
         DEBUG("Actual offset is %lld", imm);
