@@ -479,6 +479,8 @@ let add_reloc_table obj obj_name p trampolines =
             0x0009, true
         | `arm64, 0x06 (* IMAGE_REL_ARM64_PAGEOFFSET_12A *) ->
             0x000a, false
+        | `arm64, 0x07 (* IMAGE_REL_ARM64_PAGEOFFSET_12L *) ->
+            0x000c, false
         | `arm64, 0x04 (* IMAGE_REL_ARM64_PAGEBASE_REL21 *) ->
             0x000b, false
 
@@ -491,7 +493,6 @@ let add_reloc_table obj obj_name p trampolines =
         | machine, k ->
             let rtype =
               match machine, k with
-              | `arm64, 0x07 -> "IMAGE_REL_ARM64_PAGEOFFSET_12L"
               | `arm64, 0x0f -> "IMAGE_REL_ARM64_BRANCH19"
               | `arm64, 0x10 -> "IMAGE_REL_ARM64_BRANCH14"
               | _ -> Printf.sprintf "%04x" k in

@@ -43,6 +43,7 @@
 #define RELOC_BRANCH26  0x0009
 #define RELOC_PAGEOFFSET_12A 0x000a
 #define RELOC_PAGEBASE_REL21 0x000b
+#define RELOC_PAGEOFFSET_12L 0x000c
 #define RELOC_DONE      0x0100
 
 typedef struct { UINT_PTR kind; char *name; UINT_PTR *addr; } reloc_entry;
@@ -430,7 +431,7 @@ once_more_with_feeling:
       }
       DEBUG("Offset is %llx", s);
       /* XXX Existing bits should be 0? */
-      *((UINT32*) ptr->addr) += ((INT32)s >> 2);
+      *((UINT32*) ptr->addr) += (((INT32)s >> 2) & 0x3ffffff);
       DEBUG("Patched to %x", *((UINT32*)ptr->addr));
       s = 0; /* XXX Counters the nonsense below  */
       break;
@@ -440,6 +441,20 @@ once_more_with_feeling:
       *((UINT32*) ptr->addr) += ((s & 0xfff) << 10);
       DEBUG("Patched to %x", *((UINT32*)ptr->addr));
       s = 0; /* XXX Counters the nonsense below  */
+      break;
+    case RELOC_PAGEOFFSET_12L:
+      rel_offset = -1;
+      DEBUG("RELOC_PAGEOFFSET_12L for %s; s = %p; ptr->addr = %p, *ptr->addr = %x", ptr->name, (void *)(UINT_PTR)s, ptr->addr, *((UINT*)ptr->addr));
+      /* ldr/str unsigned immediate: imm12 in bits 10-21, scaled by the access
+         size encoded in bits 31-30 (log2 bytes). */
+      {
+        UINT32 instr = *((UINT32*) ptr->addr);
+        int scale = (int)(instr >> 30);
+        instr += (((UINT32)(s & 0xfff)) >> scale) << 10;
+        *((UINT32*) ptr->addr) = instr;
+      }
+      DEBUG("Patched to %x", *((UINT32*)ptr->addr));
+      s = 0;
       break;
     case RELOC_PAGEBASE_REL21:
       rel_offset = -1;
@@ -467,9 +482,16 @@ once_more_with_feeling:
         *((UINT_PTR*)jmptbl) += 16;
       } else {
         DEBUG("Actual offset is %lld", imm);
-        imm = ((imm & 0x3000) << 17) + ((imm >> 9) & 0xFFFFE0);
-        DEBUG("Computed transform of %llx", imm);
-        *((UINT32*) ptr->addr) += (UINT32)imm;
+        /* adrp needs the difference in 4KB pages between the target page and
+           the instruction's own page; computing it from the raw byte distance
+           is off by one page whenever the in-page offsets borrow. */
+        {
+          INT64 pdiff = (INT64)(s >> 12) - (INT64)(((UINT_PTR) ptr->addr) >> 12);
+          UINT32 immlo = (UINT32)(pdiff & 0x3);
+          UINT32 immhi = (UINT32)((pdiff >> 2) & 0x7ffff);
+          DEBUG("Computed transform of %llx", (unsigned long long)pdiff);
+          *((UINT32*) ptr->addr) += (immlo << 29) | (immhi << 5);
+        }
       }
       DEBUG("Patched to %x", *((UINT32*)ptr->addr));
       s = 0; /* XXX Counters the nonsense below  */
