@@ -1324,7 +1324,7 @@ let build_dll link_exe output_file files exts extra_args =
           let default_manifest =
             match !machine with
             | `x86 -> "default.manifest"
-            | `arm64 -> "default_arm64.manifest" (* XXX COMBAK *)
+            | `arm64 -> "default_amd64.manifest"
             | `x64 -> "default_amd64.manifest"
           in
           Filename.concat flexdir default_manifest
